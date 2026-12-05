@@ -2,6 +2,7 @@ import {
   Body,
   Controller,
   Get,
+  Headers,
   HttpCode,
   HttpStatus,
   Post,
@@ -16,20 +17,28 @@ export class MonitoringController {
 
   @Post()
   @HttpCode(HttpStatus.CREATED)
-  async create(@Body() body: CreateMonitoringDto) {
-    const saved = await this.monitoringService.create(body);
+  async create(
+    @Headers('x-device-key') deviceKey: string | undefined,
+    @Body() body: CreateMonitoringDto,
+  ) {
+    const result = await this.monitoringService.create(deviceKey, body);
 
     return {
       status: 'sukses',
       pesan: 'Data sensor berhasil disimpan',
-      data: saved,
+      data: result.saved,
+      config: result.config,
     };
   }
 
   @Get()
-  async findAll(@Query('limit') limit?: string) {
+  async findAll(
+    @Query('limit') limit?: string,
+    @Query('device_id') deviceId?: string,
+  ) {
     const rows = await this.monitoringService.findAll(
       limit ? Number(limit) : 50,
+      deviceId,
     );
 
     return {
@@ -39,8 +48,8 @@ export class MonitoringController {
   }
 
   @Get('latest')
-  async findLatest() {
-    const latest = await this.monitoringService.findLatest();
+  async findLatest(@Query('device_id') deviceId?: string) {
+    const latest = await this.monitoringService.findLatest(deviceId);
 
     return {
       status: 'sukses',

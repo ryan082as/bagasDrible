@@ -1,5 +1,6 @@
 import { Module } from '@nestjs/common';
 import { ConfigModule } from '@nestjs/config';
+import { DevicesModule } from './devices/devices.module';
 import { MonitoringModule } from './monitoring/monitoring.module';
 import { SupabaseModule } from './supabase/supabase.module';
 
@@ -9,6 +10,7 @@ import { SupabaseModule } from './supabase/supabase.module';
       isGlobal: true,
     }),
     SupabaseModule,
+    DevicesModule,
     MonitoringModule,
   ],
 })

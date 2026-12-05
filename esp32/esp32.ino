@@ -1,16 +1,20 @@
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
 #include <HTTPClient.h>
+#include <ArduinoJson.h>
 #include "DHT.h"
 
-// ================= 1. PENGATURAN WIFI & SERVER ONLINE =================
-const char* ssid      = "NAMA_WIFI_KAMU";       // Wajib Wi-Fi 2.4 GHz
-const char* password  = "PASSWORD_WIFI_KAMU";
+// ================= 1. PENGATURAN WIFI, SERVER & IDENTITAS ALAT =================
+const char* ssid       = "NAMA_WIFI_KAMU";       // Wajib Wi-Fi 2.4 GHz berinternet
+const char* password   = "PASSWORD_WIFI_KAMU";
 
 // Ganti dengan URL online NestJS (wajib pakai https:// dan akhiran /api/monitoring)
-const char* serverURL = "https://DOMAIN-NESTJS-KAMU.com/api/monitoring";
+const char* serverURL  = "https://DOMAIN-NESTJS-KAMU.com/api/monitoring";
 
-// false = tes sensor offline | true = kirim data ke NestJS online
+// Salin api_key unik dari hasil pendaftaran alat di web (POST /api/devices)
+const char* DEVICE_KEY = "ISI_API_KEY_ALAT_INI";
+
+// false = tes sensor offline | true = kirim data & sinkron kontrol dari web
 const bool aktifKirimDatabase = true;
 
 // ================= 2. PEMETAAN PIN =================
@@ -22,13 +26,16 @@ const int PIN_RELAY = 26;   // Relay 1 Channel 5V pin IN
 #define DHTTYPE DHT22
 DHT dht(PIN_DHT, DHTTYPE);
 
-// ================= 3. KALIBRASI & LOGIKA POMPA =================
+// ================= 3. KALIBRASI & LOGIKA POMPA (BISA DIUBAH DARI WEB) =================
 // Sesuaikan dua angka ini dari nilai "(mentah: ...)" di Serial Monitor
 const int NILAI_KERING = 3200; // 0% (kering di udara)
 const int NILAI_BASAH  = 1400; // 100% (celup air sampai batas garis putih)
 
-const int BATAS_NYALA = 30;    // Pompa NYALA jika tanah < 30%
-const int BATAS_MATI  = 60;    // Pompa MATI jika tanah >= 60%
+// Nilai default saat offline; otomatis diperbarui dari respon NestJS/Web
+int batasNyala   = 30;      // Pompa NYALA jika tanah < batasNyala (mode AUTO)
+int batasMati    = 60;      // Pompa MATI jika tanah >= batasMati (mode AUTO)
+bool modeManual  = false;   // false = AUTO, true = MANUAL dari web
+bool pompaManual = false;   // true = NYALA, false = MATI (khusus saat modeManual = true)
 
 // Default Active LOW; tukar LOW/HIGH jika relay bekerja terbalik
 const int POMPA_NYALA = LOW;
@@ -45,8 +52,8 @@ bool statusPompaNyala = false;
 unsigned long waktuBacaTerakhir  = 0;
 unsigned long waktuKirimTerakhir = 0;
 
-const unsigned long INTERVAL_BACA  = 2000;  // Baca sensor tiap 2 detik
-const unsigned long INTERVAL_KIRIM = 10000; // Kirim ke server tiap 10 detik
+const unsigned long INTERVAL_BACA  = 2000;  // Baca sensor & cek pompa tiap 2 detik
+const unsigned long INTERVAL_KIRIM = 10000; // Kirim data & ambil config web tiap 10 detik
 
 void setup() {
   Serial.begin(115200);
@@ -73,7 +80,7 @@ void loop() {
     waktuBacaTerakhir = sekarang;
 
     bacaSemuaSensor();
-    kontrolPompaOtomatis();
+    kontrolPompa();
     tampilkanKeSerial();
   }
 
@@ -102,11 +109,19 @@ void bacaSemuaSensor() {
   }
 }
 
-void kontrolPompaOtomatis() {
-  if (!statusPompaNyala && kelembabanTanah < BATAS_NYALA) {
+void kontrolPompa() {
+  if (modeManual) {
+    // Mode MANUAL: pompa sepenuhnya mengikuti tombol di web
+    digitalWrite(PIN_RELAY, pompaManual ? POMPA_NYALA : POMPA_MATI);
+    statusPompaNyala = pompaManual;
+    return;
+  }
+
+  // Mode AUTO: hysteresis mengikuti batasNyala & batasMati (bisa diubah dari web)
+  if (!statusPompaNyala && kelembabanTanah < batasNyala) {
     digitalWrite(PIN_RELAY, POMPA_NYALA);
     statusPompaNyala = true;
-  } else if (statusPompaNyala && kelembabanTanah >= BATAS_MATI) {
+  } else if (statusPompaNyala && kelembabanTanah >= batasMati) {
     digitalWrite(PIN_RELAY, POMPA_MATI);
     statusPompaNyala = false;
   }
@@ -119,6 +134,13 @@ void tampilkanKeSerial() {
   Serial.print("Suhu   : "); Serial.print(suhuUdara, 1); Serial.println(" C");
   Serial.print("Udara  : "); Serial.print(kelembabanUdara, 1); Serial.println(" %");
   Serial.print("Cahaya : "); Serial.println(nilaiCahaya);
+  Serial.print("Mode   : ");
+  if (modeManual) {
+    Serial.println("MANUAL");
+  } else {
+    Serial.print("AUTO (nyala <"); Serial.print(batasNyala);
+    Serial.print("%, mati >="); Serial.print(batasMati); Serial.println("%)");
+  }
   Serial.print("Pompa  : "); Serial.println(statusPompaNyala ? "NYALA" : "MATI");
 }
 
@@ -138,6 +160,38 @@ void hubungkanWiFi() {
   } else {
     Serial.println("\nWi-Fi gagal terhubung, sistem tetap berjalan secara offline.");
   }
+}
+
+void terapkanConfigDariServer(const String& bodyRespon) {
+  JsonDocument doc;
+  DeserializationError err = deserializeJson(doc, bodyRespon);
+
+  if (err) {
+    Serial.print("[Peringatan] Gagal parse JSON config: ");
+    Serial.println(err.c_str());
+    return;
+  }
+
+  if (!doc["config"].is<JsonObject>()) {
+    return;
+  }
+
+  JsonObject cfg = doc["config"];
+
+  const char* modeBaru = cfg["mode"] | "AUTO";
+  modeManual  = (String(modeBaru) == "MANUAL");
+  pompaManual = cfg["pompa_manual"] | false;
+
+  int nyalaBaru = cfg["batas_nyala"] | batasNyala;
+  int matiBaru  = cfg["batas_mati"]  | batasMati;
+
+  if (nyalaBaru >= 0 && matiBaru <= 100 && nyalaBaru < matiBaru) {
+    batasNyala = nyalaBaru;
+    batasMati  = matiBaru;
+  }
+
+  // Terapkan langsung agar perubahan mode/pompa manual bereaksi tanpa menunggu siklus 2 detik
+  kontrolPompa();
 }
 
 void kirimDataKeDatabase() {
@@ -161,6 +215,7 @@ void kirimDataKeDatabase() {
 
   http.addHeader("Content-Type", "application/json");
   http.addHeader("Accept", "application/json");
+  http.addHeader("x-device-key", DEVICE_KEY);
 
   String statusTeks = statusPompaNyala ? "NYALA" : "MATI";
 
@@ -174,10 +229,14 @@ void kirimDataKeDatabase() {
 
   int kodeRespon = http.POST(payload);
   if (kodeRespon > 0) {
+    String bodyRespon = http.getString();
     Serial.print("Data terkirim! Kode respon: ");
     Serial.println(kodeRespon);
-    if (kodeRespon != 200 && kodeRespon != 201) {
-      Serial.println("Isi respon: " + http.getString());
+
+    if (kodeRespon == 200 || kodeRespon == 201) {
+      terapkanConfigDariServer(bodyRespon);
+    } else {
+      Serial.println("Isi respon: " + bodyRespon);
     }
   } else {
     Serial.print("Gagal kirim data, kode error: ");
