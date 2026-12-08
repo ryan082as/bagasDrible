@@ -34,13 +34,28 @@ struct ZonaTanaman {
   int soilAdcBasah;       // Kalibrasi ADC sensor Soil 100% (celup air batas garis)
 
   // State internal (otomatis terisi program & disinkronkan dari Web):
-  int soilAdcMentah       = 0;
-  int soilPersen          = 0;
-  int soilBatasNyala      = 30;
-  int soilBatasMati       = 60;
-  bool modeManual         = false;
-  bool pompaManual        = false;
-  bool pompaStatusNyala   = false;
+  int soilAdcMentah;
+  int soilPersen;
+  int soilBatasNyala;
+  int soilBatasMati;
+  bool modeManual;
+  bool pompaManual;
+  bool pompaStatusNyala;
+
+  ZonaTanaman(int idx, const char* nm, int pSoil, int pRelay, int adcKering, int adcBasah)
+    : zoneIndex(idx),
+      nama(nm),
+      pinSoil(pSoil),
+      pinRelay(pRelay),
+      soilAdcKering(adcKering),
+      soilAdcBasah(adcBasah),
+      soilAdcMentah(0),
+      soilPersen(0),
+      soilBatasNyala(30),
+      soilBatasMati(60),
+      modeManual(false),
+      pompaManual(false),
+      pompaStatusNyala(false) {}
 };
 
 // Cukup tambah / hapus baris di bawah ini sesuai jumlah tingkat pada ESP32 ini!
