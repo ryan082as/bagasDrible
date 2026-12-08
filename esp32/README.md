@@ -1,6 +1,6 @@
-# Firmware ESP32 – Penyiram & Pemantau Tanaman IoT (Multi-Device)
+# Firmware ESP32 Modular – Rak Tanaman Bertingkat IoT (Langsung ke Supabase)
 
-Firmware ESP32 (Arduino IDE) untuk membaca sensor lingkungan, mengendalikan pompa secara otomatis (*hysteresis*) maupun **manual dari web**, serta mendukung **banyak perangkat** yang terhubung ke 1 backend **NestJS online (HTTPS)** → **Supabase**.
+Firmware ESP32 (Arduino IDE) modular untuk **1 ESP32 menangani 1 hingga 5 tingkat/baris tanaman** (sensor Soil Moisture & Relay Pompa masing-masing), dengan sensor bersama **DHT22** & **LDR** opsional, terhubung **langsung ke Supabase (HTTPS RPC)** tanpa server backend.
 
 ## Kebutuhan Arduino IDE
 - **Board:** `esp32` by Espressif Systems (`ESP32 Dev Module`)
@@ -9,20 +9,19 @@ Firmware ESP32 (Arduino IDE) untuk membaca sensor lingkungan, mengendalikan pomp
   2. `ArduinoJson` by Benoit Blanchon *(versi 7.x)*
 - **Serial Monitor:** Baud rate `115200`
 
-## Pemetaan Pin
-| Komponen | Pin Komponen | Pin ESP32 / Jalur |
-| :--- | :--- | :--- |
-| Capacitive Soil Moisture | `VCC` / `GND` / `AOUT` | `3V3` / `GND` / **GPIO 34** |
-| Sensor LDR | `VCC` / `GND` / `AO` | `3V3` / `GND` / **GPIO 35** |
-| Sensor DHT22 | `VCC` / `GND` / `DATA` | `3V3` / `GND` / **GPIO 4** |
-| Relay 1CH 5V (Kontrol) | `VCC` / `GND` / `IN` | **`VIN (5V)`** / `GND` / **GPIO 26** |
-| Relay 1CH 5V (Beban) | `COM` / `NO` | `(+)` Adaptor Pompa / `(+)` Pompa |
+## Pemetaan Pin Modular
+| Komponen | Pin ESP32 | Keterangan |
+| :--- | :---: | :--- |
+| **DHT22** *(bersama, opsional)* | **GPIO 4** | Set `PAKAI_DHT = false` jika tidak dipasang |
+| **LDR** *(bersama, opsional)* | **GPIO 35** | ADC1 — set `PAKAI_LDR = false` jika tidak dipasang |
+| **Tingkat 1** (Soil #1 / Relay #1) | **GPIO 34** / **GPIO 26** | Aktif default |
+| **Tingkat 2** (Soil #2 / Relay #2) | **GPIO 32** / **GPIO 27** | Aktif default |
+| **Tingkat 3** (Soil #3 / Relay #3) | **GPIO 33** / **GPIO 25** | Opsional (buka komentar di `daftarTingkat[]`) |
+| **Tingkat 4** (Soil #4 / Relay #4) | **GPIO 36** / **GPIO 14** | Opsional (buka komentar di `daftarTingkat[]`) |
 
 ## Konfigurasi Sebelum Upload
-Buka `esp32.ino` lalu isi:
+Buka `esp32.ino` lalu sesuaikan:
 1. `ssid` & `password` Wi-Fi **2.4 GHz** yang memiliki koneksi internet.
-2. `serverURL` dengan domain backend NestJS online (`https://<domain>/api/monitoring`).
-3. `DEVICE_KEY` dengan `api_key` unik yang didapat saat mendaftarkan alat dari web (`POST /api/devices`).
-4. Sesuaikan `NILAI_KERING` dan `NILAI_BASAH` berdasarkan angka `(mentah: ...)` pada Serial Monitor.
-
-> **Cara kerja kontrol dari web:** Setiap kali ESP32 mengirim data (`POST /api/monitoring`), server membalas dengan objek `config` terbaru (`mode`, `pompa_manual`, `batas_nyala`, `batas_mati`). ESP32 otomatis menerapkan perubahan tersebut tanpa perlu upload ulang kode.
+2. `SUPABASE_URL` & `SUPABASE_ANON_KEY` dari **Supabase Dashboard → Project Settings → API**.
+3. `DEVICE_KEY` dengan `api_key` unik milik ESP32 ini dari tabel `devices` di Supabase.
+4. Sesuaikan `PAKAI_DHT`, `PAKAI_LDR`, jumlah baris di `daftarTingkat[]`, serta `soilAdcKering` & `soilAdcBasah` tiap sensor dari angka `(ADC: ...)` pada Serial Monitor.

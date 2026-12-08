@@ -4,69 +4,86 @@
 #include <ArduinoJson.h>
 #include "DHT.h"
 
-// ================= 1. PENGATURAN WIFI, SERVER & IDENTITAS ALAT =================
-const char* ssid       = "NAMA_WIFI_KAMU";       // Wajib Wi-Fi 2.4 GHz berinternet
-const char* password   = "PASSWORD_WIFI_KAMU";
+// ================= 1. PENGATURAN WIFI, SUPABASE & IDENTITAS RAK =================
+const char* ssid              = "NAMA_WIFI_KAMU";       // Wajib Wi-Fi 2.4 GHz berinternet
+const char* password          = "PASSWORD_WIFI_KAMU";
 
-// Ganti dengan URL online NestJS (wajib pakai https:// dan akhiran /api/monitoring)
-const char* serverURL  = "https://DOMAIN-NESTJS-KAMU.com/api/monitoring";
+const char* SUPABASE_URL      = "https://PROJECT_REF_KAMU.supabase.co";
+const char* SUPABASE_ANON_KEY = "ISI_SUPABASE_ANON_KEY_KAMU";
+const char* DEVICE_KEY        = "ISI_API_KEY_ESP32_INI"; // 1 key per ESP32
 
-// Salin api_key unik dari hasil pendaftaran alat di web (POST /api/devices)
-const char* DEVICE_KEY = "ISI_API_KEY_ALAT_INI";
-
-// false = tes sensor offline | true = kirim data & sinkron kontrol dari web
 const bool aktifKirimDatabase = true;
 
-// ================= 2. PEMETAAN PIN =================
-const int PIN_TANAH = 34;   // Capacitive Soil Moisture (ADC1)
-const int PIN_LDR   = 35;   // Sensor LDR pin AO (ADC1)
-const int PIN_DHT   = 4;    // Sensor DHT22 pin DATA
-const int PIN_RELAY = 26;   // Relay 1 Channel 5V pin IN
+// ================= 2. CUSTOM SENSOR BERSAMA (OPSIONAL PER ESP32) =================
+const bool PAKAI_DHT = true;   // Ubah false jika ESP32 ini tidak memasang DHT22
+const bool PAKAI_LDR = true;   // Ubah false jika ESP32 ini tidak memasang LDR
+
+const int PIN_DHT = 4;         // Pin DATA sensor DHT22
+const int PIN_LDR = 35;        // Pin AO sensor LDR (ADC1)
 
 #define DHTTYPE DHT22
 DHT dht(PIN_DHT, DHTTYPE);
 
-// ================= 3. KALIBRASI & LOGIKA POMPA (BISA DIUBAH DARI WEB) =================
-// Sesuaikan dua angka ini dari nilai "(mentah: ...)" di Serial Monitor
-const int NILAI_KERING = 3200; // 0% (kering di udara)
-const int NILAI_BASAH  = 1400; // 100% (celup air sampai batas garis putih)
+// ================= 3. CUSTOM JUMLAH TINGKAT / BARIS TANAMAN =================
+struct ZonaTanaman {
+  int zoneIndex;          // Nomor urut tingkat: 1, 2, 3, ...
+  const char* nama;       // Nama default saat auto-register di Supabase
+  int pinSoil;            // Pin ADC1 sensor Soil Moisture: 34, 32, 33, 36, 39
+  int pinRelay;           // Pin digital Relay Pompa: 26, 27, 25, 14, 13
+  int soilAdcKering;      // Kalibrasi ADC sensor Soil 0% (kering di udara)
+  int soilAdcBasah;       // Kalibrasi ADC sensor Soil 100% (celup air batas garis)
 
-// Nilai default saat offline; otomatis diperbarui dari respon NestJS/Web
-int batasNyala   = 30;      // Pompa NYALA jika tanah < batasNyala (mode AUTO)
-int batasMati    = 60;      // Pompa MATI jika tanah >= batasMati (mode AUTO)
-bool modeManual  = false;   // false = AUTO, true = MANUAL dari web
-bool pompaManual = false;   // true = NYALA, false = MATI (khusus saat modeManual = true)
+  // State internal (otomatis terisi program & disinkronkan dari Web):
+  int soilAdcMentah       = 0;
+  int soilPersen          = 0;
+  int soilBatasNyala      = 30;
+  int soilBatasMati       = 60;
+  bool modeManual         = false;
+  bool pompaManual        = false;
+  bool pompaStatusNyala   = false;
+};
 
-// Default Active LOW; tukar LOW/HIGH jika relay bekerja terbalik
-const int POMPA_NYALA = LOW;
-const int POMPA_MATI  = HIGH;
+// Cukup tambah / hapus baris di bawah ini sesuai jumlah tingkat pada ESP32 ini!
+ZonaTanaman daftarTingkat[] = {
+  // { zoneIndex, nama,        pinSoil, pinRelay, soilAdcKering, soilAdcBasah }
+  { 1,           "Tingkat 1", 34,      26,       3200,          1400 },
+  { 2,           "Tingkat 2", 32,      27,       3200,          1400 },
+  // { 3,        "Tingkat 3", 33,      25,       3200,          1400 },
+  // { 4,        "Tingkat 4", 36,      14,       3200,          1400 },
+};
 
-// ================= 4. VARIABEL DATA & TIMER =================
-int mentahTanah       = 0;
-int kelembabanTanah   = 0;
-int nilaiCahaya       = 0;
-float suhuUdara       = 0.0;
-float kelembabanUdara = 0.0;
-bool statusPompaNyala = false;
+const int JUMLAH_TINGKAT = sizeof(daftarTingkat) / sizeof(daftarTingkat[0]);
+
+// Default Active LOW; tukar LOW/HIGH jika modul relay bekerja terbalik
+const int RELAY_NYALA = LOW;
+const int RELAY_MATI  = HIGH;
+
+// ================= 4. VARIABEL SENSOR BERSAMA & TIMER =================
+int ldrCahaya        = 0;
+float dhtSuhu        = 0.0;
+float dhtKelembaban  = 0.0;
+bool dhtValid        = false;
 
 unsigned long waktuBacaTerakhir  = 0;
 unsigned long waktuKirimTerakhir = 0;
 
 const unsigned long INTERVAL_BACA  = 2000;  // Baca sensor & cek pompa tiap 2 detik
-const unsigned long INTERVAL_KIRIM = 10000; // Kirim data & ambil config web tiap 10 detik
+const unsigned long INTERVAL_KIRIM = 10000; // Kirim semua tingkat ke Supabase tiap 10 detik
 
 void setup() {
   Serial.begin(115200);
 
-  digitalWrite(PIN_RELAY, POMPA_MATI);
-  pinMode(PIN_RELAY, OUTPUT);
+  // Matikan semua relay di awal agar pompa tidak menyala sendiri saat boot
+  for (int i = 0; i < JUMLAH_TINGKAT; i++) {
+    digitalWrite(daftarTingkat[i].pinRelay, RELAY_MATI);
+    pinMode(daftarTingkat[i].pinRelay, OUTPUT);
+  }
 
   analogSetAttenuation(ADC_11db);
 
-  // Jika modul LDR 3-pin (hanya DO), hapus tanda "//" di bawah:
-  // pinMode(PIN_LDR, INPUT);
-
-  dht.begin();
+  if (PAKAI_DHT) {
+    dht.begin();
+  }
 
   if (aktifKirimDatabase) {
     hubungkanWiFi();
@@ -80,68 +97,85 @@ void loop() {
     waktuBacaTerakhir = sekarang;
 
     bacaSemuaSensor();
-    kontrolPompa();
+    kontrolSemuaPompa();
     tampilkanKeSerial();
   }
 
   if (aktifKirimDatabase && (sekarang - waktuKirimTerakhir >= INTERVAL_KIRIM)) {
     waktuKirimTerakhir = sekarang;
-    kirimDataKeDatabase();
+    kirimDataKeSupabase();
   }
 }
 
 void bacaSemuaSensor() {
-  mentahTanah = analogRead(PIN_TANAH);
-  kelembabanTanah = map(mentahTanah, NILAI_KERING, NILAI_BASAH, 0, 100);
-  kelembabanTanah = constrain(kelembabanTanah, 0, 100);
+  // 1. Baca sensor Soil Moisture setiap tingkat
+  for (int i = 0; i < JUMLAH_TINGKAT; i++) {
+    ZonaTanaman& z = daftarTingkat[i];
+    int mentah = analogRead(z.pinSoil);
+    int persen = map(mentah, z.soilAdcKering, z.soilAdcBasah, 0, 100);
+    z.soilAdcMentah = mentah;
+    z.soilPersen    = constrain(persen, 0, 100);
+  }
 
-  // Jika modul LDR 3-pin (DO), ganti analogRead menjadi digitalRead
-  nilaiCahaya = analogRead(PIN_LDR);
+  // 2. Baca sensor LDR bersama (jika dipasang)
+  if (PAKAI_LDR) {
+    ldrCahaya = analogRead(PIN_LDR);
+  }
 
-  float bacaSuhu   = dht.readTemperature();
-  float bacaLembab = dht.readHumidity();
+  // 3. Baca sensor DHT22 bersama (jika dipasang)
+  if (PAKAI_DHT) {
+    float bacaSuhu   = dht.readTemperature();
+    float bacaLembab = dht.readHumidity();
 
-  if (!isnan(bacaSuhu) && !isnan(bacaLembab)) {
-    suhuUdara       = bacaSuhu;
-    kelembabanUdara = bacaLembab;
-  } else {
-    Serial.println("[Peringatan] Gagal membaca DHT22, cek kabel DATA.");
+    if (!isnan(bacaSuhu) && !isnan(bacaLembab)) {
+      dhtSuhu       = bacaSuhu;
+      dhtKelembaban = bacaLembab;
+      dhtValid      = true;
+    } else {
+      Serial.println("[Peringatan] Gagal membaca DHT22, cek kabel DATA.");
+    }
   }
 }
 
-void kontrolPompa() {
-  if (modeManual) {
-    // Mode MANUAL: pompa sepenuhnya mengikuti tombol di web
-    digitalWrite(PIN_RELAY, pompaManual ? POMPA_NYALA : POMPA_MATI);
-    statusPompaNyala = pompaManual;
-    return;
-  }
+void kontrolSemuaPompa() {
+  for (int i = 0; i < JUMLAH_TINGKAT; i++) {
+    ZonaTanaman& z = daftarTingkat[i];
 
-  // Mode AUTO: hysteresis mengikuti batasNyala & batasMati (bisa diubah dari web)
-  if (!statusPompaNyala && kelembabanTanah < batasNyala) {
-    digitalWrite(PIN_RELAY, POMPA_NYALA);
-    statusPompaNyala = true;
-  } else if (statusPompaNyala && kelembabanTanah >= batasMati) {
-    digitalWrite(PIN_RELAY, POMPA_MATI);
-    statusPompaNyala = false;
+    if (z.modeManual) {
+      digitalWrite(z.pinRelay, z.pompaManual ? RELAY_NYALA : RELAY_MATI);
+      z.pompaStatusNyala = z.pompaManual;
+      continue;
+    }
+
+    // Mode AUTO (Hysteresis independen per tingkat)
+    if (!z.pompaStatusNyala && z.soilPersen < z.soilBatasNyala) {
+      digitalWrite(z.pinRelay, RELAY_NYALA);
+      z.pompaStatusNyala = true;
+    } else if (z.pompaStatusNyala && z.soilPersen >= z.soilBatasMati) {
+      digitalWrite(z.pinRelay, RELAY_MATI);
+      z.pompaStatusNyala = false;
+    }
   }
 }
 
 void tampilkanKeSerial() {
-  Serial.println("----------------------------------------");
-  Serial.print("Tanah  : "); Serial.print(kelembabanTanah);
-  Serial.print(" % (mentah: "); Serial.print(mentahTanah); Serial.println(")");
-  Serial.print("Suhu   : "); Serial.print(suhuUdara, 1); Serial.println(" C");
-  Serial.print("Udara  : "); Serial.print(kelembabanUdara, 1); Serial.println(" %");
-  Serial.print("Cahaya : "); Serial.println(nilaiCahaya);
-  Serial.print("Mode   : ");
-  if (modeManual) {
-    Serial.println("MANUAL");
-  } else {
-    Serial.print("AUTO (nyala <"); Serial.print(batasNyala);
-    Serial.print("%, mati >="); Serial.print(batasMati); Serial.println("%)");
+  Serial.println("========================================");
+  if (PAKAI_DHT && dhtValid) {
+    Serial.print("DHT22  : "); Serial.print(dhtSuhu, 1); Serial.print(" C | ");
+    Serial.print(dhtKelembaban, 1); Serial.println(" %");
   }
-  Serial.print("Pompa  : "); Serial.println(statusPompaNyala ? "NYALA" : "MATI");
+  if (PAKAI_LDR) {
+    Serial.print("LDR    : "); Serial.println(ldrCahaya);
+  }
+
+  for (int i = 0; i < JUMLAH_TINGKAT; i++) {
+    ZonaTanaman& z = daftarTingkat[i];
+    Serial.print("["); Serial.print(z.nama); Serial.print("] ");
+    Serial.print("Soil: "); Serial.print(z.soilPersen);
+    Serial.print("% (ADC: "); Serial.print(z.soilAdcMentah); Serial.print(") | ");
+    Serial.print("Mode: "); Serial.print(z.modeManual ? "MANUAL" : "AUTO");
+    Serial.print(" | Pompa: "); Serial.println(z.pompaStatusNyala ? "NYALA" : "MATI");
+  }
 }
 
 void hubungkanWiFi() {
@@ -158,7 +192,7 @@ void hubungkanWiFi() {
   if (WiFi.status() == WL_CONNECTED) {
     Serial.println("\nWi-Fi Terhubung! IP: " + WiFi.localIP().toString());
   } else {
-    Serial.println("\nWi-Fi gagal terhubung, sistem tetap berjalan secara offline.");
+    Serial.println("\nWi-Fi gagal terhubung, sistem tetap berjalan offline.");
   }
 }
 
@@ -167,39 +201,49 @@ void terapkanConfigDariServer(const String& bodyRespon) {
   DeserializationError err = deserializeJson(doc, bodyRespon);
 
   if (err) {
-    Serial.print("[Peringatan] Gagal parse JSON config: ");
+    Serial.print("[Peringatan] Gagal parse JSON respon: ");
     Serial.println(err.c_str());
     return;
   }
 
-  if (!doc["config"].is<JsonObject>()) {
+  if (!doc["zones_config"].is<JsonArray>()) {
     return;
   }
 
-  JsonObject cfg = doc["config"];
+  JsonArray configs = doc["zones_config"].as<JsonArray>();
+  for (JsonObject cfg : configs) {
+    int idx = cfg["zone_index"] | 0;
 
-  const char* modeBaru = cfg["mode"] | "AUTO";
-  modeManual  = (String(modeBaru) == "MANUAL");
-  pompaManual = cfg["pompa_manual"] | false;
+    for (int i = 0; i < JUMLAH_TINGKAT; i++) {
+      if (daftarTingkat[i].zoneIndex != idx) continue;
 
-  int nyalaBaru = cfg["batas_nyala"] | batasNyala;
-  int matiBaru  = cfg["batas_mati"]  | batasMati;
+      ZonaTanaman& z = daftarTingkat[i];
+      const char* modeBaru = cfg["mode"] | "AUTO";
+      z.modeManual  = (String(modeBaru) == "MANUAL");
+      z.pompaManual = cfg["pompa_manual"] | false;
 
-  if (nyalaBaru >= 0 && matiBaru <= 100 && nyalaBaru < matiBaru) {
-    batasNyala = nyalaBaru;
-    batasMati  = matiBaru;
+      int nyalaBaru = cfg["soil_batas_nyala"] | z.soilBatasNyala;
+      int matiBaru  = cfg["soil_batas_mati"]  | z.soilBatasMati;
+
+      if (nyalaBaru >= 0 && matiBaru <= 100 && nyalaBaru < matiBaru) {
+        z.soilBatasNyala = nyalaBaru;
+        z.soilBatasMati  = matiBaru;
+      }
+      break;
+    }
   }
 
-  // Terapkan langsung agar perubahan mode/pompa manual bereaksi tanpa menunggu siklus 2 detik
-  kontrolPompa();
+  kontrolSemuaPompa();
 }
 
-void kirimDataKeDatabase() {
+void kirimDataKeSupabase() {
   if (WiFi.status() != WL_CONNECTED) {
     Serial.println("Wi-Fi terputus, mencoba menyambung ulang...");
     WiFi.reconnect();
     return;
   }
+
+  String rpcURL = String(SUPABASE_URL) + "/rest/v1/rpc/ingest_rack_monitoring";
 
   WiFiClientSecure client;
   client.setInsecure();
@@ -208,24 +252,45 @@ void kirimDataKeDatabase() {
   http.setTimeout(8000);
   http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
 
-  if (!http.begin(client, serverURL)) {
-    Serial.println("Gagal inisialisasi koneksi HTTPS.");
+  if (!http.begin(client, rpcURL)) {
+    Serial.println("Gagal inisialisasi koneksi HTTPS ke Supabase.");
     return;
   }
 
   http.addHeader("Content-Type", "application/json");
   http.addHeader("Accept", "application/json");
-  http.addHeader("x-device-key", DEVICE_KEY);
+  http.addHeader("apikey", SUPABASE_ANON_KEY);
+  http.addHeader("Authorization", String("Bearer ") + SUPABASE_ANON_KEY);
 
-  String statusTeks = statusPompaNyala ? "NYALA" : "MATI";
+  JsonDocument reqDoc;
+  reqDoc["p_api_key"] = DEVICE_KEY;
 
-  String payload = "{";
-  payload += "\"kelembaban_tanah\":" + String(kelembabanTanah) + ",";
-  payload += "\"suhu\":" + String(suhuUdara, 1) + ",";
-  payload += "\"kelembaban_udara\":" + String(kelembabanUdara, 1) + ",";
-  payload += "\"cahaya\":" + String(nilaiCahaya) + ",";
-  payload += "\"status_pompa\":\"" + statusTeks + "\"";
-  payload += "}";
+  if (PAKAI_DHT && dhtValid) {
+    reqDoc["p_dht_suhu"]       = round(dhtSuhu * 10.0) / 10.0;
+    reqDoc["p_dht_kelembaban"] = round(dhtKelembaban * 10.0) / 10.0;
+  } else {
+    reqDoc["p_dht_suhu"]       = nullptr;
+    reqDoc["p_dht_kelembaban"] = nullptr;
+  }
+
+  if (PAKAI_LDR) {
+    reqDoc["p_ldr_cahaya"] = ldrCahaya;
+  } else {
+    reqDoc["p_ldr_cahaya"] = nullptr;
+  }
+
+  JsonArray zonesArr = reqDoc["p_zones"].to<JsonArray>();
+  for (int i = 0; i < JUMLAH_TINGKAT; i++) {
+    ZonaTanaman& z = daftarTingkat[i];
+    JsonObject obj = zonesArr.add<JsonObject>();
+    obj["zone_index"]      = z.zoneIndex;
+    obj["nama"]            = z.nama;
+    obj["soil_kelembaban"] = z.soilPersen;
+    obj["pompa_status"]    = z.pompaStatusNyala ? "NYALA" : "MATI";
+  }
+
+  String payload;
+  serializeJson(reqDoc, payload);
 
   int kodeRespon = http.POST(payload);
   if (kodeRespon > 0) {
@@ -239,7 +304,7 @@ void kirimDataKeDatabase() {
       Serial.println("Isi respon: " + bodyRespon);
     }
   } else {
-    Serial.print("Gagal kirim data, kode error: ");
+    Serial.print("Gagal kirim data, error: ");
     Serial.println(http.errorToString(kodeRespon));
   }
 
